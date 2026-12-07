@@ -6,7 +6,7 @@ Customers browse products, fill a cart, apply promo codes, check out and manage 
 The main design goals were: **never oversell stock**, **never trust the client for prices**, and **keep checkout atomic and safe to retry**.
 
 **Postman collection:** [`docs/postman/ecommerce-api.postman_collection.json`](docs/postman/ecommerce-api.postman_collection.json)
-(Import it into Postman, run **Login**, and the token is saved automatically.)
+(Import it into Postman, run **Login**, and the token is saved automatically. When using Docker, point the collection's base URL to `http://localhost/api`.)
 
 ---
 
@@ -22,15 +22,84 @@ The main design goals were: **never oversell stock**, **never trust the client f
 - **Concurrency:** pessimistic row locking, explained in [section 6](#6-concurrency).
 - **Validation and errors:** Form Requests, meaningful status codes and one JSON error format.
 
-- **Bonus features implemented:** Redis caching of the product list, queued order-confirmation emails (events + listeners), idempotent checkout, API rate limiting, database indexes, and an admin panel for products and promotion codes.
-- **Not implemented:** Docker/Laravel Sail setup, due to the available assessment timeframe. The project can be run locally using the setup instructions above.
-- **Not included:** Docker/Sail.
+- **Bonus features implemented:** Redis caching of the product list, queued order-confirmation emails (events + listeners), idempotent checkout, API rate limiting, database indexes, an admin panel for products and promotion codes, and a **Docker setup with Laravel Sail** (see [section 2](#2-setup)).
 
 ---
 
 ## 2. Setup
 
-**Requirements:** PHP 8.2+ (extensions `bcmath`, `pdo_mysql`, `mbstring`, `openssl`), Composer 2, MySQL 8, Redis is optional.
+There are two ways to run the project. **Docker is the recommended one**: it needs nothing installed except Docker.
+
+### Option A: Docker (Laravel Sail, recommended)
+
+Runs the application, MySQL, Redis and phpMyAdmin in containers. No local PHP, MySQL, Redis or Composer is needed.
+
+**Requirements:** Git and Docker Desktop. On Windows, enable WSL2 and clone the project **inside** the WSL distribution (for example in `~/projects`). Running it from `C:\` is very slow because every file read crosses between Windows and Linux.
+
+```bash
+git clone <repository-url>
+cd e-commerce-order-promotion-api
+cp .env.example .env
+
+# Install dependencies using a temporary container (no local PHP needed)
+docker run --rm -u "$(id -u):$(id -g)" -v "$(pwd):/var/www/html" -w /var/www/html \
+  laravelsail/php82-composer:latest composer install --ignore-platform-reqs
+
+./vendor/bin/sail up -d
+./vendor/bin/sail artisan key:generate
+./vendor/bin/sail artisan migrate --seed
+```
+
+The first `sail up -d` builds the image and takes a few minutes; later starts take seconds.
+
+| Service | URL / host |
+|---|---|
+| API | http://localhost/api |
+| Admin panel | http://localhost/admin |
+| phpMyAdmin | http://localhost:8081 |
+| MySQL (from your machine) | `127.0.0.1:3307`, user `sail` |
+| Redis (from your machine) | `127.0.0.1:6380` |
+
+The ports on your machine come from `.env`, so they can be changed without touching `compose.yaml`:
+
+| Variable | Default | Service |
+|---|---|---|
+| `APP_PORT` | `80` | Application |
+| `FORWARD_PMA_PORT` | `8081` | phpMyAdmin |
+| `FORWARD_DB_PORT` | `3307` | MySQL |
+| `FORWARD_REDIS_PORT` | `6380` | Redis |
+| `VITE_PORT` | `5173` | Vite |
+
+Inside the Docker network the services talk to each other by name (`DB_HOST=mysql`, `REDIS_HOST=redis`) on the standard ports, so these variables only affect how you reach the services from your own machine.
+
+Run the queue worker in a separate terminal so order e-mails are sent:
+
+```bash
+./vendor/bin/sail artisan queue:work
+```
+
+With Docker, every `php artisan ...` or `composer ...` command in this README becomes `./vendor/bin/sail artisan ...` or `./vendor/bin/sail composer ...`, and `php artisan test` becomes `./vendor/bin/sail test`.
+
+Useful commands:
+
+| Command | What it does |
+|---|---|
+| `./vendor/bin/sail up -d` | Start the containers in the background |
+| `./vendor/bin/sail stop` | Stop the containers (data is kept) |
+| `./vendor/bin/sail down` | Remove the containers (data is kept in the volumes) |
+| `./vendor/bin/sail down -v` | Remove the containers **and the volumes** (the database is lost) |
+| `./vendor/bin/sail ps` | Show the running containers and their ports |
+| `./vendor/bin/sail shell` | Open a shell inside the application container |
+
+Troubleshooting:
+
+- **"port is already allocated":** another program uses that port (for example a local web server on port 80). Change the matching variable in `.env` (`APP_PORT`, `FORWARD_DB_PORT`, `FORWARD_REDIS_PORT` or `FORWARD_PMA_PORT`), set `APP_URL` to match, and run `sail up -d` again.
+- **"Access denied for user sail":** the database password was changed after the first start. MySQL stores its credentials in the volume when it is first created, so run `sail down -v` and start again. `DB_PASSWORD` and `DOCKER_DB_PASSWORD` must have the same value.
+- **`docker` is not found inside WSL:** in Docker Desktop, open *Settings > Resources > WSL Integration* and enable your distribution.
+
+### Option B: Local PHP (without Docker)
+
+**Requirements:** PHP 8.2+ (extensions `bcmath`, `pdo_mysql`, `mbstring`, `openssl`), Composer 2, MySQL 8. Redis is optional.
 
 ```bash
 composer install
@@ -38,7 +107,7 @@ cp .env.example .env                  # PowerShell: copy .env.example .env
 php artisan key:generate
 ```
 
-Create an empty MySQL database, then set these values in `.env`:
+`.env.example` is prepared for Docker. Create an empty MySQL database, then change these values in `.env`:
 
 ```env
 DB_CONNECTION=mysql
@@ -48,6 +117,8 @@ DB_DATABASE=ecommerce_api
 DB_USERNAME=root
 DB_PASSWORD=
 ```
+
+If you do not run Redis, also set `CACHE_STORE=database` (the rate limiter uses the cache too). If you do, set `REDIS_HOST=127.0.0.1`.
 
 Then:
 
@@ -59,14 +130,14 @@ php artisan queue:work                # separate terminal: sends order e-mails
 
 ### Environment variables
 
-| Variable | Default | Meaning |
+| Variable | Value in `.env.example` | Meaning |
 |---|---|---|
-| `CACHE_STORE` | `database` | Use `redis` for the product list cache in production |
+| `CACHE_STORE` | `redis` | Used for the product list cache and rate limiting. Use `database` if Redis is not available |
 | `QUEUE_CONNECTION` | `database` | `redis` also works; no code change needed |
-| `REDIS_CLIENT` | `phpredis` in `.env.example` | Use `predis` if the PHP extension is not installed (e.g. on Windows) |
+| `REDIS_CLIENT` | `predis` | A pure-PHP client, so no PHP extension is required. `phpredis` also works if the extension is installed |
 | `MAIL_MAILER` | `log` | E-mails are written to `storage/logs/laravel.log` |
 
-**Redis (optional):** set `CACHE_STORE=redis` (and `QUEUE_CONNECTION=redis`). If Redis is down, the product list falls back to the database and logs a warning, so the API keeps working.
+**Redis:** if Redis is down, the product list falls back to the database and logs a warning, so the product API keeps working.
 
 ### Seeded accounts
 
@@ -90,16 +161,18 @@ App\Models\PromotionCode::create([
 ### Tests
 
 ```bash
-php artisan test
+php artisan test                      # with Docker: ./vendor/bin/sail test
 ```
 
-Tests run on in-memory SQLite (no MySQL needed). They cover authentication, product filters and caching, the cart, every coupon rule, checkout, idempotency, the order snapshot, cancellation, and the "two customers compete for the last items" scenario. SQLite ignores row locks, so the tests verify the business rules; the real lock behaviour is shown in [section 6.3](#63-trying-it-on-mysql).
+Tests run against a separate MySQL database named `testing`, which the Docker setup creates automatically, so they never touch your development data. Without Docker, create a `testing` database and adjust the `DB_*` values in `phpunit.xml`.
+
+They cover authentication, product filters and caching, the cart, every coupon rule, checkout, idempotency, the order snapshot, cancellation, and the "two customers compete for the last items" scenario. A test runs in a single PHP process, so it verifies the business rules; the real lock behaviour between two connections is shown in [section 6.3](#63-trying-it-on-mysql).
 
 ---
 
 ## 3. API documentation
 
-Base URL: `http://127.0.0.1:8000/api` · JSON · `Authorization: Bearer <token>` for protected routes.
+Base URL: `http://localhost/api` with Docker, or `http://127.0.0.1:8000/api` with `php artisan serve` · JSON · `Authorization: Bearer <token>` for protected routes.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -213,6 +286,7 @@ app/
 ├── Events/OrderPlaced  →  Listeners/SendOrderConfirmationEmail (queued)
 └── Providers/AppServiceProvider   rate limiters
 bootstrap/app.php             API exception handling
+compose.yaml                  Docker services (app, MySQL, Redis, phpMyAdmin)
 ```
 
 Request flow: route (throttle + auth) → Form Request → Controller → Service (transaction) → Resource → `ApiResponse`.
@@ -229,6 +303,7 @@ Decisions:
 8. **The event is fired after commit**, only for newly created orders. A rolled-back checkout or an idempotent replay never sends an e-mail.
 9. **Order status transitions live in one place** (`Order::STATUS_TRANSITIONS` and `canTransitionTo()`):
    `pending → confirmed → shipped → delivered`, and `cancelled` is allowed only from `pending` or `confirmed`.
+10. **One command to run everything.** `compose.yaml` defines the whole environment, and every port is read from `.env`, so several projects can run side by side by choosing different ports.
 
 ---
 
@@ -299,8 +374,32 @@ Extra safety:
 - **Promotion limits:** the promotion row is locked too, so two customers cannot both take the last allowed usage.
 - **Cancellation:** the order row is locked and the status is read *after* the lock. Parallel cancel requests restore the stock exactly once.
 
+### 6.3 Trying it on MySQL
 
-One request returns `201`, the other `409 insufficient_stock`, and the stock never goes negative.
+A single test process cannot show two database connections competing, so this is a manual demo. It needs MySQL (the Docker setup already provides it) and shows a second transaction **waiting** for the first one.
+
+Open two terminals and run `./vendor/bin/sail artisan tinker` in each (`php artisan tinker` without Docker).
+
+**Terminal 1** holds the lock for 20 seconds:
+
+```php
+DB::transaction(function () {
+    $p = App\Models\Product::lockForUpdate()->find(1);
+    echo "T1 locked, stock = {$p->stock_quantity}\n";
+    sleep(20);
+});
+```
+
+**Terminal 2**, run right after Terminal 1 starts:
+
+```php
+DB::transaction(function () {
+    $p = App\Models\Product::lockForUpdate()->find(1);
+    echo "T2 got the lock, stock = {$p->stock_quantity}\n";
+});
+```
+
+Terminal 2 prints nothing until Terminal 1 commits, and then it reads the **fresh** stock value. This is exactly why `CheckoutService` re-reads price and stock *after* the lock: in the real checkout, the second customer sees the reduced stock. One request returns `201`, the other `409 insufficient_stock`, and the stock never goes negative.
 
 ### 6.4 Idempotent checkout
 
@@ -314,7 +413,7 @@ The client sends a UUID in `Idempotency-Key`. It is stored on the order with a u
 
 **Product list cache.** Each filter combination and page is cached under a key that contains a version number. Changing or deleting a product in the admin panel bumps the version, which invalidates all cached lists at once. Entries also expire after `PRODUCT_LIST_CACHE_TTL` seconds. Checkout never reads the cache.
 
-**Queue and events.** `OrderPlaced` → `SendOrderConfirmationEmail` (queued, 3 tries, back-off of 10 s then 60 s). Run `php artisan queue:work`.
+**Queue and events.** `OrderPlaced` → `SendOrderConfirmationEmail` (queued, 3 tries, back-off of 10 s then 60 s). Run `php artisan queue:work` (with Docker: `./vendor/bin/sail artisan queue:work`).
 
 **Rate limiting.**
 
@@ -343,5 +442,5 @@ The client sends a UUID in `Idempotency-Key`. It is stored on the order with a u
 | Sanctum personal access tokens | Simple and revocable | Tokens do not expire by default |
 | Rate limits by IP on public routes | Protects login and registration | Users behind one NAT share a limit |
 | Blade admin panel instead of a JSON admin API | Usable right away | Not scriptable |
+| Docker Compose through Laravel Sail, development only | Same environment for everyone, one-command start, ports configurable from `.env` | Sail runs `artisan serve` and is not a production image. A real deployment needs its own Dockerfile with PHP-FPM and a web server, plus managed MySQL and Redis |
 | Order status transitions modelled, but no admin screen to move orders along and no payment gateway | Keeps the scope on the assessment | Needed next: order management and payment attempts |
-
